@@ -1394,3 +1394,167 @@ func TestNewClientHandshakeTimeout(t *testing.T) {
 	default:
 	}
 }
+
+// nhtPrefixBytes encodes a ZAPI prefix in the form used by a
+// NEXTHOP_UPDATE: address family (2), prefix length (1), and the full
+// address (4 or 16 bytes). FRR writes the full address even for a /0
+// prefix; the length field carries the actual length.
+func nhtPrefixBytes(p Prefix) []byte {
+	b := make([]byte, 3)
+	binary.BigEndian.PutUint16(b[:2], uint16(p.Family))
+	b[2] = p.PrefixLen
+	switch p.Family {
+	case syscall.AF_INET:
+		a := p.Prefix.As4()
+		b = append(b, a[:]...)
+	case syscall.AF_INET6:
+		a := p.Prefix.As16()
+		b = append(b, a[:]...)
+	}
+	return b
+}
+
+// nhtNexthopBytes encodes one nexthop as FRR 8.x/ZAPI6 writes it:
+// vrf_id (4), type (1), flags (1), gate (4 or 16), ifindex (4).
+func nhtNexthopBytes(nh Nexthop, family uint8) []byte {
+	b := make([]byte, 4)
+	binary.BigEndian.PutUint32(b, nh.VrfID)
+	b = append(b, byte(nh.Type))
+	b = append(b, 0) // flags
+	switch family {
+	case syscall.AF_INET:
+		a := nh.Gate.As4()
+		b = append(b, a[:]...)
+	case syscall.AF_INET6:
+		a := nh.Gate.As16()
+		b = append(b, a[:]...)
+	}
+	return binary.BigEndian.AppendUint32(b, nh.Ifindex)
+}
+
+// frr82NHTBytes builds the body of a FRR 8.2 NEXTHOP_UPDATE. Field order
+// follows zapi_nexthop_update_decode() in frr-8.2.2 lib/zclient.c and
+// zebra_send_rnh_update() in frr-8.2.2 zebra/zebra_rnh.c:
+// message, safi, match (tracked), resolved route, type, instance,
+// distance, metric, nexthop count, nexthops.
+func frr82NHTBytes(tracked, resolved Prefix, typ RouteType, distance uint8, metric uint32, nexthops []Nexthop) []byte {
+	b := binary.BigEndian.AppendUint32(nil, 0) // message
+	b = binary.BigEndian.AppendUint16(b, uint16(SafiUnicast))
+	b = append(b, nhtPrefixBytes(tracked)...)
+	b = append(b, nhtPrefixBytes(resolved)...)
+	b = append(b, byte(typ))
+	b = binary.BigEndian.AppendUint16(b, 0) // instance
+	b = append(b, distance)
+	b = binary.BigEndian.AppendUint32(b, metric)
+	b = append(b, byte(len(nexthops)))
+	for _, nh := range nexthops {
+		b = append(b, nhtNexthopBytes(nh, resolved.Family)...)
+	}
+	return b
+}
+
+// The NHT cache and RIB lookup in pkg/server are keyed on
+// NexthopUpdateBody.Prefix. FRR 8.2 sends the tracked next hop first and
+// the route used to resolve it second; the first one must be exposed.
+func Test_NexthopUpdateBodyFRR82TrackedPrefix(t *testing.T) {
+	sw := NewSoftware(6, "frr8.2.2")
+	v4Tracked := Prefix{Family: syscall.AF_INET, PrefixLen: 32, Prefix: netip.MustParseAddr("198.18.9.1")}
+	v4Resolved := Prefix{Family: syscall.AF_INET, PrefixLen: 24, Prefix: netip.MustParseAddr("198.18.9.0")}
+	v6Tracked := Prefix{Family: syscall.AF_INET6, PrefixLen: 128, Prefix: netip.MustParseAddr("2001:db8::1")}
+	v6Resolved := Prefix{Family: syscall.AF_INET6, PrefixLen: 64, Prefix: netip.MustParseAddr("2001:db8::")}
+	v4ZeroResolved := Prefix{Family: syscall.AF_INET, PrefixLen: 0, Prefix: netip.IPv4Unspecified()}
+
+	reachableNH := Nexthop{
+		Type:    nexthopTypeIPv4IFIndex,
+		Gate:    netip.MustParseAddr("192.0.2.1"),
+		Ifindex: 2,
+	}
+
+	tests := []struct {
+		name     string
+		tracked  Prefix
+		resolved Prefix
+		typ      RouteType
+		distance uint8
+		metric   uint32
+		nexthops []Nexthop
+	}{
+		{"IPv4 tracked /32 resolved /24 unreachable", v4Tracked, v4Resolved, 0, 0, 0, nil},
+		{"IPv6 tracked /128 resolved /64 unreachable", v6Tracked, v6Resolved, 0, 0, 0, nil},
+		{"tracked and resolved identical", v4Tracked, v4Tracked, 0, 0, 0, nil},
+		{"reachable with one nexthop", v4Tracked, v4Resolved, RouteBGP, 20, 100, []Nexthop{reachableNH}},
+		{"zeroed resolved prefix preserves family", v4Tracked, v4ZeroResolved, 0, 0, 0, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := &NexthopUpdateBody{}
+			err := body.decodeFromBytes(frr82NHTBytes(tt.tracked, tt.resolved, tt.typ, tt.distance, tt.metric, tt.nexthops), 6, sw)
+			require.NoError(t, err)
+			assert.Equal(t, tt.tracked, body.Prefix, "Prefix must be the tracked next hop, not the resolved route")
+			assert.Equal(t, SafiUnicast, body.Safi)
+			assert.Equal(t, tt.metric, body.Metric)
+			assert.Len(t, body.Nexthops, len(tt.nexthops))
+			if len(tt.nexthops) != 0 {
+				assert.Equal(t, tt.nexthops[0].Gate, body.Nexthops[0].Gate)
+				assert.Equal(t, tt.nexthops[0].Ifindex, body.Nexthops[0].Ifindex)
+			}
+		})
+	}
+}
+
+func Test_NexthopUpdateBodyFRR82Malformed(t *testing.T) {
+	sw := NewSoftware(6, "frr8.2.2")
+	tracked := Prefix{Family: syscall.AF_INET, PrefixLen: 32, Prefix: netip.MustParseAddr("198.18.9.1")}
+	resolved := Prefix{Family: syscall.AF_INET, PrefixLen: 24, Prefix: netip.MustParseAddr("198.18.9.0")}
+	valid := frr82NHTBytes(tracked, resolved, 0, 0, 0, nil)
+
+	invFamily := binary.BigEndian.AppendUint32(nil, 0)
+	invFamily = binary.BigEndian.AppendUint16(invFamily, uint16(SafiUnicast))
+	invFamily = binary.BigEndian.AppendUint16(invFamily, 99)
+	invFamily = append(invFamily, 32)
+	invFamily = append(invFamily, 198, 18, 9, 1)
+
+	truncatedNexthop := frr82NHTBytes(tracked, resolved, RouteBGP, 20, 100, []Nexthop{{
+		Type: nexthopTypeIPv4IFIndex, Gate: netip.MustParseAddr("192.0.2.1"), Ifindex: 2,
+	}})
+	truncatedNexthop = truncatedNexthop[:len(truncatedNexthop)-2]
+
+	tests := []struct {
+		name string
+		data []byte
+	}{
+		{"truncated match prefix", valid[:4+2+2+1+2]},
+		{"invalid match family", invFamily},
+		{"truncated resolved prefix", valid[:4+2+2+1+4+3+2]},
+		{"truncated nexthop", truncatedNexthop},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := &NexthopUpdateBody{}
+			assert.Error(t, body.decodeFromBytes(tt.data, 6, sw))
+		})
+	}
+}
+
+// Before FRR 8.2 the single prefix is the tracked next hop. The older
+// format must keep working unchanged.
+func Test_NexthopUpdateBodyFRR81SinglePrefix(t *testing.T) {
+	sw := NewSoftware(6, "frr8.1")
+	tracked := Prefix{Family: syscall.AF_INET, PrefixLen: 32, Prefix: netip.MustParseAddr("198.18.9.1")}
+	nh := Nexthop{Type: nexthopTypeIPv4IFIndex, Gate: netip.MustParseAddr("192.0.2.1"), Ifindex: 2}
+
+	b := binary.BigEndian.AppendUint32(nil, 0) // message, FRR >= 7.5
+	b = append(b, nhtPrefixBytes(tracked)...)
+	b = append(b, byte(RouteBGP))
+	b = binary.BigEndian.AppendUint16(b, 0) // instance
+	b = append(b, 20)                       // distance
+	b = binary.BigEndian.AppendUint32(b, 100)
+	b = append(b, 1) // nexthop count
+	b = append(b, nhtNexthopBytes(nh, syscall.AF_INET)...)
+
+	body := &NexthopUpdateBody{}
+	require.NoError(t, body.decodeFromBytes(b, 6, sw))
+	assert.Equal(t, tracked, body.Prefix)
+	assert.Len(t, body.Nexthops, 1)
+	assert.Equal(t, nh.Gate, body.Nexthops[0].Gate)
+}

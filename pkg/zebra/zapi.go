@@ -3345,7 +3345,10 @@ func (b *NexthopRegisterBody) string(version uint8, software Software) string {
 	return strings.Join(s, ", ")
 }
 
-// NexthopUpdateBody uses same data structure as IPRoute (zapi_route) after frr4 (Zapi5)
+// NexthopUpdateBody uses same data structure as IPRoute (zapi_route) after frr4 (Zapi5).
+// On a successful decode, Prefix is the next hop that was tracked, as in the
+// pre-FRR 8.2 layout. FRR 8.2 also carries the route that resolved it, but that
+// route is not a stable key.
 type NexthopUpdateBody IPRouteBody
 
 // Ref: send_client in zebra/zebra_rnh.c of Quagga1.2&FRR3&FRR5(ZAPI3&4$5) and until FRR7.4
@@ -3410,6 +3413,11 @@ func (b *NexthopUpdateBody) serialize(version uint8, software Software) ([]byte,
 // Ref: bgp_parse_nexthop_update in bgpd/bgp_nht.c of Quagga1.2&FRR3 (ZAPI3&4)
 // Ref: zapi_nexthop_update_decode in lib/zclient.c of FRR5.x&FRR6&FRR7.x&FRR8 (ZAPI5&6)
 func (b *NexthopUpdateBody) decodeFromBytes(data []byte, version uint8, software Software) error {
+	// FRR 8.2 carries the tracked next hop first and the route that
+	// resolved it second. Keep the tracked prefix for the exported Prefix
+	// field, as it was before FRR 8.2 and as every caller uses it.
+	var tracked *Prefix
+
 	if version == 6 && software.name == "frr" && software.version >= 7.5 { // since frr7.5
 		if len(data) < 4 {
 			return errors.New("invalid message length: missing message")
@@ -3423,7 +3431,7 @@ func (b *NexthopUpdateBody) decodeFromBytes(data []byte, version uint8, software
 			}
 			b.Safi = Safi(binary.BigEndian.Uint16(data[:2]))
 			var match Prefix
-			match.Family = uint8(binary.BigEndian.Uint16(data[2:4])) // STREAM_GETC(s, match->prefixlen);
+			match.Family = uint8(binary.BigEndian.Uint16(data[2:4])) // STREAM_GETW(s, match->family);
 			match.PrefixLen = data[4]                                // STREAM_GETC(s, match->prefixlen);
 			addrByteLen, err := addressByteLength(match.Family)
 			if err != nil {
@@ -3432,7 +3440,8 @@ func (b *NexthopUpdateBody) decodeFromBytes(data []byte, version uint8, software
 			if len(data) < 5+addrByteLen {
 				return errors.New("invalid message length: missing match prefix")
 			}
-			match.Prefix = ipFromFamily(b.Prefix.Family, data[5:5+addrByteLen])
+			match.Prefix = ipFromFamily(match.Family, data[5:5+addrByteLen])
+			tracked = &match
 			data = data[5+addrByteLen:]
 		}
 	}
@@ -3519,6 +3528,9 @@ func (b *NexthopUpdateBody) decodeFromBytes(data []byte, version uint8, software
 		return err
 	}
 	// offset += nexthopsByteLen
+	if tracked != nil {
+		b.Prefix = *tracked
+	}
 	return nil
 }
 
